@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import os
 from typing import IO, TYPE_CHECKING, Iterator, List, Sequence
 
 from docx.blkcntnr import BlockItemContainer
 from docx.enum.section import WD_SECTION
 from docx.enum.text import WD_BREAK
+from docx.publish import publish_revisions
 from docx.section import Section, Sections
 from docx.shared import ElementProxy, Emu, Inches, Length
 from docx.text.run import Run
@@ -202,6 +204,53 @@ class Document(ElementProxy):
         file-like object.
         """
         self._part.save(path_or_stream)
+
+    def publish_revisions(
+        self,
+        path: str | os.PathLike[str],
+        decisions: dict[tuple[str, str], bool],
+    ) -> None:
+        """Write a review-published copy of this document to the file at `path`.
+
+        The inline ``<w:ins>`` and ``<w:del>`` revision marks in the document body and
+        in existing header and footer parts are resolved according to `decisions`,
+        then the resulting package is written to `path` and can be reopened with
+        :func:`docx.Document`. This document itself is not modified, including any
+        unsaved edits; publishing again with different `decisions` still starts from
+        this same in-memory document.
+
+        `decisions` maps each revision mark to a review outcome. A key is a
+        ``(partname, w:id)`` tuple where `partname` is the absolute in-package path
+        of the part containing the mark, e.g. ``("/word/document.xml", "7")``, and
+        `w:id` is the mark's ``w:id`` attribute as a string. The value is ``True`` to
+        accept the mark or ``False`` to reject it:
+
+        * **Accept an insertion** / **reject a deletion** — the mark is unwrapped and
+          its contents remain, in their original order. On a rejected deletion,
+          surviving ``<w:delText>`` and ``<w:delInstrText>`` elements are restored to
+          ``<w:t>`` and ``<w:instrText>`` respectively.
+        * **Reject an insertion** / **accept a deletion** — the whole marked subtree
+          is removed, including any nested revision marks; the decisions on those
+          inner marks cannot save it.
+
+        Every mark, including ones nested inside a discarded mark, must have a
+        decision. |ValueError| is raised if a decision is missing, extra, or not a
+        boolean, if a mark's ``w:id`` is missing, empty, or duplicated within a part,
+        if a revision mark is used somewhere other than directly in a paragraph or
+        inside another revision mark, or if a decision names a part outside the
+        document body and existing headers/footers.
+
+        Relationships are maintained per part: when discarded content removes the
+        last ``r:``-namespace reference in a part to a relationship (such as an image
+        or hyperlink relationship), that relationship is dropped. An image part is
+        removed from the ZIP only when it can no longer be reached from the package
+        root through the remaining relationships. Parts not involved in publishing are
+        written exactly as a regular :meth:`save` would write them.
+
+        If validation or packaging fails, an existing file at `path` is left with its
+        original bytes and no file is created where none existed.
+        """
+        publish_revisions(self._part, path, decisions)
 
     @property
     def sections(self) -> Sections:
