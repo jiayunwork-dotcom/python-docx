@@ -47,6 +47,17 @@ def _parse_mark(mark_ref):
     return partname, w_id
 
 
+def _wrap_in_mark(elm, tag, w_id):
+    """Move `elm` into a new `w:ins`/`w:del` mark at its current position."""
+    parent = elm.getparent()
+    index = list(parent).index(elm)
+    mark = _mark(tag, w_id)
+    parent.remove(elm)
+    mark.append(elm)
+    parent.insert(index, mark)
+    return mark
+
+
 def _output_path(filename):
     return absjoin(scratch_dir, filename)
 
@@ -133,6 +144,56 @@ def given_an_existing_output_file_with_known_bytes(context):
     context.original_bytes = b"original-bytes"
     with open(context.output_path, "wb") as f:
         f.write(context.original_bytes)
+
+
+@given("a document with a comment over a run and an inserted run")
+def given_a_document_with_a_comment_over_a_run_and_an_inserted_run(context):
+    document = Document()
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run("commented")
+    document.add_comment(run, "nice", author="ann")
+    paragraph._p.append(
+        parse_xml(
+            '<w:ins xmlns:w="%s" w:id="1" w:author="a" w:date="2026-01-01T00:00:00Z">'
+            "<w:r><w:t>INS</w:t></w:r></w:ins>" % W_NS
+        )
+    )
+    context.decisions = {}
+    context.document = document
+
+
+@given("a document with a comment spanning an inserted run")
+def given_a_document_with_a_comment_spanning_an_inserted_run(context):
+    document = Document()
+    paragraph = document.add_paragraph()
+    keep_run = paragraph.add_run("keep")
+    drop_run = paragraph.add_run("drop")
+    document.add_comment([keep_run, drop_run], "both", author="ann")
+    _wrap_in_mark(drop_run._r, W_INS, "1")
+    context.decisions = {}
+    context.document = document
+
+
+@given("a document with a comment on an inserted run")
+def given_a_document_with_a_comment_on_an_inserted_run(context):
+    document = Document()
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run("doomed")
+    document.add_comment(run, "on inserted text", author="ann")
+    _wrap_in_mark(run._r, W_INS, "1")
+    context.decisions = {}
+    context.document = document
+
+
+@given("a document with comment markers but no comment entry")
+def given_a_document_with_comment_markers_but_no_comment_entry(context):
+    document = Document()
+    run = document.add_paragraph().add_run("commented")
+    document.add_comment(run, "entry removed below", author="ann")
+    comments_elm = document.part._comments_part.element
+    comments_elm.remove(comments_elm[0])
+    context.decisions = {}
+    context.document = document
 
 
 # -- when ==================================================================
@@ -314,3 +375,43 @@ def then_image_part_remains(context):
 def then_output_file_unchanged(context):
     with open(context.output_path, "rb") as f:
         assert f.read() == context.original_bytes
+
+
+@then("the published document has a comment with text '{text}'")
+def then_published_document_has_comment(context, text):
+    document = Document(context.output_path)
+    assert any(comment.text == text for comment in document.comments)
+
+
+@then("the published document has no comments part")
+def then_published_document_has_no_comments_part(context):
+    with zipfile.ZipFile(context.output_path) as z:
+        assert "word/comments.xml" not in z.namelist()
+
+
+@then("the published comment markers are consistent")
+def then_published_comment_markers_are_consistent(context):
+    document = Document(context.output_path)
+    body = document.part.element
+    marker_ids = set()
+    for elm in body.iter():
+        if not isinstance(elm.tag, str):
+            continue
+        if etree.QName(elm).localname in (
+            "commentRangeStart",
+            "commentRangeEnd",
+            "commentReference",
+        ):
+            marker_ids.add(elm.get(W_ID))
+    entry_ids = {str(comment.comment_id) for comment in document.comments}
+    assert marker_ids == entry_ids
+    for comment_id in entry_ids:
+        kinds = [
+            etree.QName(elm).localname
+            for elm in body.iter()
+            if isinstance(elm.tag, str)
+            and etree.QName(elm).localname
+            in ("commentRangeStart", "commentRangeEnd", "commentReference")
+            and elm.get(W_ID) == comment_id
+        ]
+        assert kinds == ["commentRangeStart", "commentRangeEnd", "commentReference"]

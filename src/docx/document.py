@@ -237,8 +237,20 @@ class Document(ElementProxy):
         decision. |ValueError| is raised if a decision is missing, extra, or not a
         boolean, if a mark's ``w:id`` is missing, empty, or duplicated within a part,
         if a revision mark is used somewhere other than directly in a paragraph or
-        inside another revision mark, or if a decision names a part outside the
-        document body and existing headers/footers.
+        inside another revision mark, if a decision names a part outside the
+        document body and existing headers/footers, or if the comment range markers
+        in the document body do not correspond one-to-one with the entries of the
+        comments part.
+
+        Comments anchored in the document body (see :meth:`add_comment`) are carried
+        over. Each comment's reference range is recognized in the original document,
+        before any mark is resolved. After resolution, a comment whose range still
+        contains runs keeps its entry — id, content, author, and timestamp — and is
+        re-anchored around the surviving runs, while a comment whose range is left
+        empty is removed along with its three markers. Relationships used only by
+        removed comments are dropped; ones still used by remaining comments are
+        kept. When no comment survives, the comments part and the relationship to
+        it leave the package as well.
 
         Relationships are maintained per part: when discarded content removes the
         last ``r:``-namespace reference in a part to a relationship (such as an image

@@ -9,10 +9,11 @@ file with `Document()` to verify the on-disk result.
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import posixpath
 import zipfile
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import pytest
 from lxml import etree
@@ -22,12 +23,14 @@ from docx.document import Document as DocumentObject
 from docx.oxml.ns import nsmap
 from docx.oxml.parser import parse_xml
 
-from .unitutil.file import docx_path
+from .unitutil.file import docx_path, test_file
 
 W_NS = nsmap["w"]
 R_NS = nsmap["r"]
 W_INS = "{%s}ins" % W_NS
 W_DEL = "{%s}del" % W_NS
+W_T = "{%s}t" % W_NS
+W_DEL_TEXT = "{%s}delText" % W_NS
 W_ID = "{%s}id" % W_NS
 R_ID = "{%s}id" % R_NS
 
@@ -80,6 +83,69 @@ def _part_rels_xml(path: str, partname: str) -> str:
     ).lstrip("/")
     with zipfile.ZipFile(path) as z:
         return z.read(rels_partname).decode("utf-8")
+
+
+def _namelist(path: str) -> List[str]:
+    with zipfile.ZipFile(path) as z:
+        return z.namelist()
+
+
+def _wrap_in_mark(elm: etree._Element, tag: str, w_id: str) -> etree._Element:
+    """Move `elm` into a new `w:ins`/`w:del` mark at its current position."""
+    parent = elm.getparent()
+    assert parent is not None
+    index = list(parent).index(elm)
+    mark = _mark(tag, w_id)
+    parent.remove(elm)
+    mark.append(elm)
+    parent.insert(index, mark)
+    if tag == W_DEL:
+        for t in mark.iter(W_T):
+            t.tag = W_DEL_TEXT
+    return mark
+
+
+def _element_text(elm: etree._Element) -> str:
+    """The concatenated `w:t` text of `elm` (avoids the itertext() quirks)."""
+    return "".join(t.text or "" for t in elm.iter(W_T))
+
+
+def _comment_marker_sequence(element: etree._Element, comment_id: int) -> List[str]:
+    """The kinds of the body markers of `comment_id`, in document order."""
+    kinds = []
+    for elm in element.iter():
+        if not isinstance(elm.tag, str) or etree.QName(elm).namespace != W_NS:
+            continue
+        localname = etree.QName(elm).localname
+        if localname in (
+            "commentRangeStart",
+            "commentRangeEnd",
+            "commentReference",
+        ) and elm.get(W_ID) == str(comment_id):
+            kinds.append(localname)
+    return kinds
+
+
+def _assert_comments_consistent(document: DocumentObject) -> None:
+    """Each comment entry matches its three body markers exactly, and vice versa."""
+    body = document.part.element
+    marker_ids = {
+        elm.get(W_ID)
+        for elm in body.iter()
+        if isinstance(elm.tag, str)
+        and etree.QName(elm).namespace == W_NS
+        and etree.QName(elm).localname
+        in ("commentRangeStart", "commentRangeEnd", "commentReference")
+    }
+    entry_ids = {str(comment.comment_id) for comment in document.comments}
+    assert marker_ids == entry_ids
+    for comment_id in entry_ids:
+        assert _comment_marker_sequence(body, int(comment_id)) == [
+            "commentRangeStart",
+            "commentRangeEnd",
+            "commentReference",
+        ]
+        assert document.comments.get(int(comment_id)) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -510,3 +576,431 @@ class DescribePublishRevisions:
                 assert zout.read(name) == zsave.read(name), name
             # -- the dropped image really is absent --
             assert "word/media/image1.png" not in zout.namelist()
+
+
+# ---------------------------------------------------------------------------
+# comments
+# ---------------------------------------------------------------------------
+
+
+class DescribePublishRevisionsWithComments:
+    """Comment handling of `Document.publish_revisions()`."""
+
+    def it_carries_a_comment_through_when_its_range_survives(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("commented")
+        comment = document.add_comment(run, "looks good", author="ann")
+        comment._comment_elm.date = dt.datetime(2026, 2, 3, 4, 5, 6, tzinfo=dt.timezone.utc)
+        paragraph._p.append(
+            parse_xml(
+                '<w:ins xmlns:w="%s" w:id="1" w:author="a" w:date="2026-01-01T00:00:00Z">'
+                "<w:r><w:t>INS</w:t></w:r></w:ins>" % W_NS
+            )
+        )
+        path = str(tmp_path / "kept.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): True})
+
+        # -- the comments part, its relationship, and implicit rels all survive --
+        names = _namelist(path)
+        assert "word/comments.xml" in names
+        assert "word/styles.xml" in names
+        assert "word/settings.xml" in names
+        assert "comments" in _part_rels_xml(path, "/word/document.xml")
+        # -- the entry keeps id, content, author, and timestamp --
+        reopened = Document(path)
+        kept = reopened.comments.get(comment.comment_id)
+        assert kept is not None
+        assert kept.text == "looks good"
+        assert kept.author == "ann"
+        assert kept.timestamp == dt.datetime(2026, 2, 3, 4, 5, 6, tzinfo=dt.timezone.utc)
+        # -- the markers still bracket exactly the commented run --
+        assert reopened.paragraphs[0].text == "commentedINS"
+        _assert_comments_consistent(reopened)
+        body = reopened.part.element
+        start = body.xpath("//w:commentRangeStart")[0]
+        assert _element_text(start.getnext()) == "commented"
+        end = body.xpath("//w:commentRangeEnd")[0]
+        assert _element_text(end.getprevious()) == "commented"
+
+    def it_reanchors_a_comment_around_its_surviving_runs(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        keep_run = paragraph.add_run("keep")
+        drop_run = paragraph.add_run("drop")
+        comment = document.add_comment([keep_run, drop_run], "both", author="ann")
+        _wrap_in_mark(drop_run._r, W_INS, "1")
+        path = str(tmp_path / "shrunk.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        reopened = Document(path)
+        assert reopened.paragraphs[0].text == "keep"
+        assert reopened.comments.get(comment.comment_id) is not None
+        _assert_comments_consistent(reopened)
+        body = reopened.part.element
+        # -- the range shrank to just the surviving run --
+        start = body.xpath("//w:commentRangeStart")[0]
+        assert _element_text(start.getnext()) == "keep"
+        end = body.xpath("//w:commentRangeEnd")[0]
+        assert _element_text(end.getprevious()) == "keep"
+
+    def it_removes_a_comment_whose_range_is_emptied(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("doomed")
+        document.add_comment(run, "on inserted text", author="ann")
+        _wrap_in_mark(run._r, W_INS, "1")
+        path = str(tmp_path / "emptied.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        # -- the last comment takes the comments part and its relationship along --
+        names = _namelist(path)
+        assert "word/comments.xml" not in names
+        assert "comments" not in _part_rels_xml(path, "/word/document.xml")
+        assert "comments" not in _part_xml(path, "/[Content_Types].xml")
+        reopened = Document(path)
+        assert reopened.paragraphs[0].text == ""
+        _assert_comments_consistent(reopened)
+
+    def it_removes_markers_that_survived_their_range_runs(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("doomed")
+        document.add_comment(run, "on inserted text", author="ann")
+        # -- the start marker and the run are discarded together by the outer mark --
+        start = document.part.element.xpath("//w:commentRangeStart")[0]
+        paragraph._p.remove(start)
+        ins = _wrap_in_mark(run._r, W_INS, "1")
+        ins.insert(0, start)
+        path = str(tmp_path / "marker-inside.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        reopened = Document(path)
+        assert reopened.paragraphs[0].text == ""
+        _assert_comments_consistent(reopened)
+        assert "word/comments.xml" not in _namelist(path)
+
+    def it_keeps_the_comments_part_when_any_comment_survives(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        drop_run = paragraph.add_run("drop")
+        keep_run = paragraph.add_run("keep")
+        dropped = document.add_comment(drop_run, "drop me", author="ann")
+        kept = document.add_comment(keep_run, "keep me", author="bob")
+        _wrap_in_mark(drop_run._r, W_INS, "1")
+        path = str(tmp_path / "some-kept.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        names = _namelist(path)
+        assert "word/comments.xml" in names
+        assert "comments" in _part_rels_xml(path, "/word/document.xml")
+        reopened = Document(path)
+        assert reopened.comments.get(dropped.comment_id) is None
+        surviving = reopened.comments.get(kept.comment_id)
+        assert surviving is not None
+        assert surviving.text == "keep me"
+        assert surviving.author == "bob"
+        _assert_comments_consistent(reopened)
+
+    def it_prunes_relationships_and_images_of_removed_comments(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        drop_run = paragraph.add_run("drop")
+        keep_run = paragraph.add_run("keep")
+        dropped = document.add_comment(drop_run, "with image A", author="ann")
+        kept = document.add_comment(keep_run, "with image B", author="bob")
+        dropped.paragraphs[0].add_run().add_picture(test_file("python-icon.png"))
+        kept.paragraphs[0].add_run().add_picture(test_file("monty-truth.png"))
+        _wrap_in_mark(drop_run._r, W_INS, "1")
+        path = str(tmp_path / "comment-images.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        # -- the removed comment's image relationship and part are gone --
+        comments_rels = _part_rels_xml(path, "/word/comments.xml")
+        assert "image1.png" not in comments_rels
+        assert "image2.png" in comments_rels
+        names = _namelist(path)
+        assert "word/media/image1.png" not in names
+        assert "word/media/image2.png" in names
+        _assert_comments_consistent(Document(path))
+
+    def it_keeps_a_relationship_still_used_by_a_surviving_comment(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        drop_run = paragraph.add_run("drop")
+        keep_run = paragraph.add_run("keep")
+        dropped = document.add_comment(drop_run, "gone", author="ann")
+        kept = document.add_comment(keep_run, "stays", author="bob")
+        # -- both comments embed the same image, sharing one relationship --
+        dropped.paragraphs[0].add_run().add_picture(test_file("python-icon.png"))
+        kept.paragraphs[0].add_run().add_picture(test_file("python-icon.png"))
+        _wrap_in_mark(drop_run._r, W_INS, "1")
+        path = str(tmp_path / "shared-comment-image.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        # -- the surviving comment keeps the shared relationship and image part --
+        assert "image1.png" in _part_rels_xml(path, "/word/comments.xml")
+        assert "word/media/image1.png" in _namelist(path)
+        _assert_comments_consistent(Document(path))
+
+    def it_keeps_an_image_part_still_referenced_elsewhere(self, tmp_path):
+        document = Document()
+        document.add_picture(test_file("python-icon.png"))
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("doomed")
+        comment = document.add_comment(run, "shares the body image", author="ann")
+        # -- same image file, so the comment and the body share one image part --
+        comment.paragraphs[0].add_run().add_picture(test_file("python-icon.png"))
+        _wrap_in_mark(run._r, W_INS, "1")
+        path = str(tmp_path / "shared-image.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        assert "word/media/image1.png" in _namelist(path)
+        assert "word/comments.xml" not in _namelist(path)
+
+    def it_handles_overlapping_comments_independently(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run1 = paragraph.add_run("one")
+        run2 = paragraph.add_run("two")
+        run3 = paragraph.add_run("three")
+        first = document.add_comment([run1, run2], "A", author="ann")
+        second = document.add_comment([run2, run3], "B", author="bob")
+        _wrap_in_mark(run2._r, W_DEL, "1")
+        path = str(tmp_path / "overlap.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): True})
+
+        reopened = Document(path)
+        assert reopened.paragraphs[0].text == "onethree"
+        assert reopened.comments.get(first.comment_id) is not None
+        assert reopened.comments.get(second.comment_id) is not None
+        _assert_comments_consistent(reopened)
+        body = reopened.part.element
+        # -- each comment is re-anchored around its own surviving run --
+        start_a = body.xpath("//w:commentRangeStart[@w:id='%d']" % first.comment_id)[0]
+        assert _element_text(start_a.getnext()) == "one"
+        start_b = body.xpath("//w:commentRangeStart[@w:id='%d']" % second.comment_id)[0]
+        assert _element_text(start_b.getnext()) == "three"
+
+    def it_reanchors_a_cross_paragraph_comment(self, tmp_path):
+        document = Document()
+        run1 = document.add_paragraph().add_run("first")
+        run2 = document.add_paragraph().add_run("second")
+        comment = document.add_comment([run1, run2], "spans paragraphs", author="ann")
+        _wrap_in_mark(run2._r, W_DEL, "1")
+        path = str(tmp_path / "cross-paragraph.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): True})
+
+        reopened = Document(path)
+        assert [p.text for p in reopened.paragraphs] == ["first", ""]
+        assert reopened.comments.get(comment.comment_id) is not None
+        _assert_comments_consistent(reopened)
+        # -- the end marker moved back into the first paragraph --
+        end = reopened.part.element.xpath("//w:commentRangeEnd")[0]
+        assert end.getparent() is reopened.paragraphs[0]._p
+
+    def it_keeps_a_comment_over_a_rejected_deletion(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("restored")
+        comment = document.add_comment(run, "still here", author="ann")
+        _wrap_in_mark(run._r, W_DEL, "1")
+        path = str(tmp_path / "rejected-deletion.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        reopened = Document(path)
+        assert reopened.paragraphs[0].text == "restored"
+        assert reopened.comments.get(comment.comment_id) is not None
+        _assert_comments_consistent(reopened)
+
+    def it_counts_runs_discarded_with_an_outer_mark_as_removed(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("nested")
+        document.add_comment(run, "on nested text", author="ann")
+        inner = _wrap_in_mark(run._r, W_INS, "2")
+        _wrap_in_mark(inner, W_INS, "1")
+        path = str(tmp_path / "outer-discarded.docx")
+
+        # -- the inner decision cannot rescue the run discarded with the outer mark --
+        document.publish_revisions(
+            path,
+            {
+                ("/word/document.xml", "1"): False,
+                ("/word/document.xml", "2"): True,
+            },
+        )
+
+        reopened = Document(path)
+        assert reopened.paragraphs[0].text == ""
+        _assert_comments_consistent(reopened)
+        assert "word/comments.xml" not in _namelist(path)
+
+    def it_recomputes_ranges_from_the_original_when_republishing(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("maybe")
+        comment = document.add_comment(run, "on the fence", author="ann")
+        _wrap_in_mark(run._r, W_INS, "1")
+        accept_path = str(tmp_path / "accept.docx")
+        reject_path = str(tmp_path / "reject.docx")
+
+        document.publish_revisions(accept_path, {("/word/document.xml", "1"): True})
+        document.publish_revisions(reject_path, {("/word/document.xml", "1"): False})
+
+        accepted = Document(accept_path)
+        assert accepted.paragraphs[0].text == "maybe"
+        assert accepted.comments.get(comment.comment_id) is not None
+        _assert_comments_consistent(accepted)
+        rejected = Document(reject_path)
+        assert rejected.paragraphs[0].text == ""
+        assert rejected.comments.get(comment.comment_id) is None
+        _assert_comments_consistent(rejected)
+
+    def it_leaves_the_source_document_and_comment_objects_unchanged(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        drop_run = paragraph.add_run("drop")
+        keep_run = paragraph.add_run("keep")
+        dropped = document.add_comment(drop_run, "drop me", author="ann")
+        kept = document.add_comment(keep_run, "keep me", author="bob")
+        _wrap_in_mark(drop_run._r, W_INS, "1")
+        body_xml_before = document.part.element.xml
+        comments_xml_before = document.part._comments_part.element.xml
+        path = str(tmp_path / "immutability.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        assert document.part.element.xml == body_xml_before
+        assert document.part._comments_part.element.xml == comments_xml_before
+        assert dropped.text == "drop me"
+        assert dropped.author == "ann"
+        assert kept.text == "keep me"
+        assert len(document.comments) == 2
+
+    def it_allocates_no_retained_id_when_adding_comments_after_reopening(self, tmp_path):
+        document = Document()
+        paragraph = document.add_paragraph()
+        drop_run = paragraph.add_run("drop")
+        keep_run = paragraph.add_run("keep")
+        document.add_comment(drop_run, "drop me", author="ann")
+        kept = document.add_comment(keep_run, "keep me", author="bob")
+        _wrap_in_mark(drop_run._r, W_INS, "1")
+        path = str(tmp_path / "id-allocation.docx")
+
+        document.publish_revisions(path, {("/word/document.xml", "1"): False})
+
+        reopened = Document(path)
+        new_comment = reopened.add_comment(reopened.paragraphs[0].runs[0], "fresh")
+        # -- the retained comment id is not reused --
+        assert new_comment.comment_id != kept.comment_id
+        retained = reopened.comments.get(kept.comment_id)
+        assert retained is not None
+        assert retained.text == "keep me"
+        _assert_comments_consistent(reopened)
+
+    # -- comment validation ---------------------------------------------------
+
+    def it_raises_value_error_when_an_entry_has_no_markers(self, tmp_path):
+        document = Document()
+        document.add_paragraph("plain")
+        # -- an entry in the comments part with no body markers --
+        document.comments.add_comment("orphan entry", author="ann")
+        path = str(tmp_path / "orphan-entry.docx")
+
+        with pytest.raises(ValueError, match="markers are missing"):
+            document.publish_revisions(path, {})
+
+        assert not os.path.exists(path)
+
+    def it_raises_value_error_when_markers_have_no_entry(self, tmp_path):
+        document = Document()
+        run = document.add_paragraph().add_run("commented")
+        document.add_comment(run, "entry removed below", author="ann")
+        comments_elm = document.part._comments_part.element
+        comments_elm.remove(comments_elm[0])
+        path = str(tmp_path / "orphan-markers.docx")
+
+        with pytest.raises(ValueError, match="no matching w:comment entry"):
+            document.publish_revisions(path, {})
+
+        assert not os.path.exists(path)
+
+    def it_raises_value_error_for_a_duplicate_marker(self, tmp_path):
+        document = Document()
+        run = document.add_paragraph().add_run("commented")
+        document.add_comment(run, "dup", author="ann")
+        run._r.addprevious(parse_xml('<w:commentRangeStart xmlns:w="%s" w:id="0"/>' % W_NS))
+        path = str(tmp_path / "duplicate-marker.docx")
+
+        with pytest.raises(ValueError, match="duplicate w:commentRangeStart"):
+            document.publish_revisions(path, {})
+
+        assert not os.path.exists(path)
+
+    def it_raises_value_error_for_a_duplicate_entry(self, tmp_path):
+        import copy
+
+        document = Document()
+        run = document.add_paragraph().add_run("commented")
+        document.add_comment(run, "dup", author="ann")
+        comments_elm = document.part._comments_part.element
+        comments_elm.append(copy.deepcopy(comments_elm[0]))
+        path = str(tmp_path / "duplicate-entry.docx")
+
+        with pytest.raises(ValueError, match="duplicate w:comment entry"):
+            document.publish_revisions(path, {})
+
+        assert not os.path.exists(path)
+
+    def it_raises_value_error_for_a_missing_marker(self, tmp_path):
+        document = Document()
+        run = document.add_paragraph().add_run("commented")
+        document.add_comment(run, "no end", author="ann")
+        end = document.part.element.xpath("//w:commentRangeEnd")[0]
+        end.getparent().remove(end)
+        path = str(tmp_path / "missing-marker.docx")
+
+        with pytest.raises(ValueError, match="missing its w:commentRangeEnd marker"):
+            document.publish_revisions(path, {})
+
+        assert not os.path.exists(path)
+
+    def it_raises_value_error_for_out_of_order_markers(self, tmp_path):
+        document = Document()
+        run = document.add_paragraph().add_run("commented")
+        document.add_comment(run, "scrambled", author="ann")
+        body = document.part.element
+        end = body.xpath("//w:commentRangeEnd")[0]
+        reference_run = body.xpath("//w:r[w:commentReference]")[0]
+        reference_run.getparent().remove(reference_run)
+        end.addprevious(reference_run)
+        path = str(tmp_path / "out-of-order.docx")
+
+        with pytest.raises(ValueError, match="out of order"):
+            document.publish_revisions(path, {})
+
+        assert not os.path.exists(path)
+
+    def it_leaves_an_existing_file_untouched_when_comment_validation_fails(self, tmp_path):
+        target = tmp_path / "existing.docx"
+        target.write_bytes(b"original-bytes")
+        document = Document()
+        document.add_paragraph("plain")
+        document.comments.add_comment("orphan entry", author="ann")
+
+        with pytest.raises(ValueError, match="markers are missing"):
+            document.publish_revisions(str(target), {})
+
+        assert target.read_bytes() == b"original-bytes"

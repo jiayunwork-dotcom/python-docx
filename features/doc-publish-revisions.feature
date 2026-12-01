@@ -75,3 +75,30 @@ Feature: Publish reviewed revision marks
      When I publish the document without any decisions
     Then publishing raises ValueError mentioning 'missing decisions'
      And the output file still has its original bytes
+
+  Scenario: A comment is carried through when its range survives
+    Given a document with a comment over a run and an inserted run
+     When I record accepting mark '/word/document.xml:1'
+      And I publish the document
+    Then the published document has a comment with text 'nice'
+     And the published comment markers are consistent
+
+  Scenario: A comment is re-anchored around its surviving runs
+    Given a document with a comment spanning an inserted run
+     When I record rejecting mark '/word/document.xml:1'
+      And I publish the document
+    Then the published paragraph text is 'keep'
+     And the published document has a comment with text 'both'
+     And the published comment markers are consistent
+
+  Scenario: A comment whose range is emptied leaves the package
+    Given a document with a comment on an inserted run
+     When I record rejecting mark '/word/document.xml:1'
+      And I publish the document
+    Then the published document has no comments part
+     And the published document contains no 'w:commentRangeStart' element
+
+  Scenario: Comment markers without a matching entry are rejected
+    Given a document with comment markers but no comment entry
+     When I publish the document
+    Then publishing raises ValueError mentioning 'no matching w:comment entry'

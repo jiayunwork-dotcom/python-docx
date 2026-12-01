@@ -71,6 +71,41 @@ A full publish looks like this::
     document.publish_revisions("alternative.docx", decisions)
 
 
+Comments
+--------
+
+Comments anchored in the document body with
+:meth:`~Document.add_comment` are carried through a publish. The reference
+range of each comment -- its ``w:commentRangeStart`` and
+``w:commentRangeEnd`` markers and the runs between them -- is recognized in
+the original document, before any revision mark is resolved:
+
+* A comment whose range still contains runs after resolution keeps its entry,
+  including its id, content, author, and timestamp. The range markers are
+  re-anchored around the surviving runs: the start marker goes before the
+  first surviving run, the end marker after the last one, and the comment
+  reference into a dedicated run right after the end marker. Comments whose
+  ranges overlap or span paragraphs are each re-anchored independently.
+* A comment whose range is left empty -- because every run in it was
+  discarded, possibly along with an enclosing revision mark -- is removed
+  from the comments part together with its three markers.
+
+The comments part is kept consistent with the body. Relationships that only
+removed comments were using, for example to an image embedded in a removed
+comment, are dropped, while relationships still used by a remaining comment
+are kept; an image part orphaned this way leaves the ZIP like any other
+unreachable image. When no comment survives, the comments part and the
+document's relationship to it are removed from the published package as well.
+
+Every comment must have exactly one entry in the comments part and exactly
+one ``w:commentRangeStart``, ``w:commentRangeEnd``, and
+``w:commentReference`` marker, in that order, in the document body. A missing
+or duplicated marker or entry, markers out of order, or markers without a
+matching entry raises |ValueError|. Reopening the published file with
+:func:`docx.Document` yields comments that match the body markers, and new
+comments added then do not reuse the ids of the retained ones.
+
+
 Images and hyperlinks
 ---------------------
 
