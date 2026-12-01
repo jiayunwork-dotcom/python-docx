@@ -89,6 +89,47 @@ class Document(ElementProxy):
 
         return comment
 
+    def append_excerpt(self, source: Document, start: int, stop: int) -> List[Paragraph]:
+        """Append an excerpt of `source`'s body paragraphs to this document.
+
+        The paragraphs ``source.paragraphs[start:stop]`` are copied in their original
+        order and appended to the end of this document's body; the newly created
+        |Paragraph| objects are returned as a list. `source` must be a different
+        |Document| object and `start`/`stop` must be plain integers (booleans are
+        rejected) satisfying ``0 <= start <= stop <= len(source.paragraphs)``;
+        otherwise |ValueError| is raised.
+
+        Only self-contained content is copied:
+
+        * **Bookmarks** are carried over only when their non-empty ``w:id`` forms a
+          single named start/end pair in the source body whose start precedes its end
+          and both markers are inside the selection. Surviving bookmarks receive fresh
+          ids and names that do not collide with any already present in this document
+          (name comparison is case-insensitive). Every other bookmark marker is
+          removed.
+        * **Hyperlinks** with a relationship id (``r:id``) are not copied as links;
+          the hyperlink wrapper is removed and its inner content remains. A
+          relationship-free ``w:hyperlink`` whose ``w:anchor`` uniquely identifies a
+          bookmark carried over by this call (case-insensitive) is rewritten to point
+          at the bookmark's new name; all other anchors are unwrapped the same way.
+        * **Inline pictures** are copied from the source's internal image
+          relationships, preserving the original image bytes and display dimensions;
+          each new drawing gets a ``docPr`` id unique within this document. Floating
+          pictures, broken image references, and any ``r:``-namespace reference other
+          than hyperlink ``r:id`` and ``a:blip`` ``r:embed`` raise |ValueError|.
+        * Fields, comments, tracked changes, and paragraph-internal section breaks
+          raise |ValueError|. Paragraph styles, character styles, and numbering
+          references are stripped; text and direct (run/paragraph) formatting are
+          retained.
+
+        The source document is never modified. Validation and the copy are completed
+        before anything in this document changes, so a failed call leaves this
+        document's body, relationships, and media parts untouched.
+        """
+        from docx.excerpt import _ExcerptCopier
+
+        return _ExcerptCopier(self, source, start, stop).copy()
+
     def add_heading(self, text: str = "", level: int = 1):
         """Return a heading paragraph newly added to the end of the document.
 

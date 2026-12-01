@@ -3,6 +3,15 @@
 Release History
 ---------------
 
+Unreleased
+++++++++++
+
+- Add ``Document.append_excerpt(source, start, stop)`` to append a self-contained
+  copy of a slice of another document's body paragraphs, carrying over only valid
+  bookmark pairs, anchor-only internal hyperlinks, and inline pictures while
+  unwrapping external links and stripping style and numbering references
+
+
 1.2.0 (2025-06-16)
 ++++++++++++++++++
 
